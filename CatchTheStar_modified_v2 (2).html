@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Catch the Star</title>
+  <style>
+    :root{--bg:#0b1220;--card:#0f1724;--accent:#ffd166;--text:#e6eef8}
+    *{box-sizing:border-box;font-family:Tahoma,Arial,Helvetica,sans-serif}
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,#071029 0%, #0b1220 100%);color:var(--text);display:flex;align-items:center;justify-content:center}
+    .container{width:920px;max-width:95%;background:rgba(255,255,255,0.03);padding:18px;border-radius:14px;box-shadow:0 8px 30px rgba(2,6,23,0.6)}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+    h1{font-size:20px;margin:0}
+    .controls{display:flex;gap:8px;align-items:center}
+    button{background:var(--accent);border:none;color:#081020;padding:8px 12px;border-radius:8px;font-weight:700;cursor:pointer}
+    #game{background:linear-gradient(180deg,#081827,#072033);border-radius:10px;padding:12px;display:flex;gap:12px}
+    .canvas-wrap{flex:1;display:flex;flex-direction:column;align-items:center}
+    canvas{background:linear-gradient(180deg,#0b2330,#061522);border-radius:8px;max-width:100%;height:auto}
+    .sidebar{width:220px;min-width:180px;background:rgba(255,255,255,0.02);padding:12px;border-radius:8px}
+    .stat{margin-bottom:10px}
+    .hint{font-size:13px;opacity:0.85}
+    .footer{margin-top:10px;text-align:center;font-size:13px;opacity:0.9}
+    .big{font-size:32px;font-weight:800}
+    @media (max-width:720px){.container{padding:12px}.sidebar{display:none}}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Catch the Star!</h1>
+      <div class="controls">
+        <button id="startBtn">Start Game</button>
+        <button id="restartBtn">Restart</button>
+      </div>
+    </header>
+
+    <div id="game">
+      <div class="canvas-wrap">
+        <canvas id="c" width="900" height="540"></canvas>
+        <div class="footer hint">Control with ◀ ▶  — Catch the falling stars!</div>
+      </div>
+
+      <aside class="sidebar">
+        <div class="stat">Score: <div id="score" class="big">0</div></div>
+        <div class="stat">Level: <div id="level">1 / 1000</div></div>
+        <div class="stat">Speed: <div id="speed">1.0</div></div>
+        <div class="stat">Lives: <div id="lives">3</div></div>
+        <hr />
+        <div><strong>Game rules</strong></div>
+        <ul>
+          <li>Catch the stars to score points.</li>
+          <li>Progress through up to 1000 levels; colors and speed change with level.</li>
+        </ul>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    // Modified: Added 1000 levels, level-based color changes (HSL), progressive speed scaling, and sounds.
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    const startBtn = document.getElementById('startBtn');
+    const restartBtn = document.getElementById('restartBtn');
+    const scoreEl = document.getElementById('score');
+    const levelEl = document.getElementById('level');
+    const speedEl = document.getElementById('speed');
+    const livesEl = document.getElementById('lives');
+
+    let W = canvas.width; let H = canvas.height;
+    let animationId = null;
+
+    // Game status
+    const MAX_LEVEL = 1000;
+    const state = {
+      score:0,
+      level:1,
+      baseSpeed:1.0, // baseline speed
+      speed:1.0,
+      lives:3,
+      running:false
+    };
+
+    // player — board (paddle)
+    const player = {w:120,h:14,x:(W-120)/2,y:H-32,speed:8};
+
+    // stars
+    let stars = [];
+
+    // Audio (WebAudio simple effects)
+    const audioCtx = (() => {
+      try { return new (window.AudioContext || window.webkitAudioContext)(); }
+      catch(e){ return null; }
+    })();
+
+    function playTone(freq, duration=0.08, type='sine', gain=0.12){
+      if(!audioCtx) return;
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = type;
+      o.frequency.value = freq;
+      g.gain.value = gain;
+      o.connect(g); g.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      o.start(now);
+      g.gain.setValueAtTime(gain, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      o.stop(now + duration + 0.02);
+    }
+    function playCollect(){ playTone(880, 0.12, 'sine', 0.12); }
+    function playLose(){ playTone(220, 0.35, 'sawtooth', 0.14); }
+    function playClick(){ playTone(660, 0.09, 'square', 0.08); }
+
+    // spawn star — uses current speed
+    function spawnStar(){
+      const size = 10 + Math.random()*18; // star's size
+      // vertical velocity influenced by level speed
+      const vy = 1.2 + Math.random()*1.6 + state.speed * 0.6;
+      stars.push({
+        x: Math.random()*(W-2*size)+size,
+        y: -size,
+        r: size/2,
+        vy: vy,
+        points: Math.round(size)
+      });
+    }
+
+    // color helpers: produce HSL values based on level
+    function levelHue(level){
+      // Use golden angle to distribute hues smoothly across levels
+      return (level * 137.508) % 360;
+    }
+    function levelColor(level, sat=85, light=60){
+      return `hsl(${Math.round(levelHue(level))} ${sat}% ${light}%)`;
+    }
+
+    // drawing helpers
+    function drawRoundedRect(x,y,w,h,r){
+      ctx.beginPath();
+      ctx.moveTo(x+r,y);
+      ctx.arcTo(x+w,y,x+w,y+h,r);
+      ctx.arcTo(x+w,y+h,x,y+h,r);
+      ctx.arcTo(x,y+h,x,y,r);
+      ctx.arcTo(x,y,x+w,y,r);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function draw(){
+      ctx.clearRect(0,0,W,H);
+
+      // dynamic background based on level (subtle)
+      const h1 = levelHue(state.level);
+      const bgTop = `hsl(${Math.round(h1)} 60% 6%)`;
+      const bgBottom = `hsl(${Math.round((h1+40)%360)} 55% 8%)`;
+      // draw background
+      const g = ctx.createLinearGradient(0,0,0,H);
+      g.addColorStop(0, bgTop);
+      g.addColorStop(1, bgBottom);
+      ctx.fillStyle = g;
+      drawRoundedRect(0,0,W,H,10);
+
+      // paddle color varies with level
+      ctx.fillStyle = levelColor(state.level, 95, 55);
+      drawRoundedRect(player.x,player.y,player.w,player.h,8);
+
+      // drawing stars with color based on level (but with a brighter lightness)
+      stars.forEach(s=>{
+        ctx.beginPath();
+        const starHue = levelHue(state.level + Math.round(s.x) % 10);
+        const starColor = `hsl(${Math.round(starHue)} 95% 62%)`;
+        ctx.fillStyle = starColor;
+        ctx.shadowColor = starColor;
+        ctx.shadowBlur = 16;
+        ctx.arc(s.x,s.y,s.r,0,Math.PI*2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      });
+
+      // HUD small
+      ctx.fillStyle='rgba(255,255,255,0.06)';
+      ctx.fillRect(8,8,160,38);
+      ctx.fillStyle='rgba(230,238,248,0.95)';
+      ctx.font='14px Tahoma';
+      ctx.fillText('Score: '+state.score,16,30);
+    }
+
+    function update(){
+      // cap level
+      if(state.level > MAX_LEVEL) state.level = MAX_LEVEL;
+
+      // Update each star
+      for(let i = stars.length-1; i>=0; i--){
+        const s = stars[i];
+        s.y += s.vy;
+        // collision with paddle
+        if(s.y + s.r >= player.y){
+          if(s.x > player.x && s.x < player.x + player.w){
+            // captured
+            state.score += s.points;
+            playCollect();
+            // level progression rule: increase level when score reaches threshold for next level
+            // threshold simple formula: next threshold = level * 100
+            while(state.level < MAX_LEVEL && state.score >= state.level * 100){
+              state.level++;
+              // recalc speed whenever level increases
+              recalcSpeed();
+            }
+            stars.splice(i,1);
+          } else if(s.y - s.r > H){
+            // missed (fell)
+            state.lives -= 1;
+            playLose();
+            stars.splice(i,1);
+            if(state.lives <= 0){ endGame(); return; }
+          }
+        } else if(s.y - s.r > H){
+          stars.splice(i,1);
+        }
+      }
+
+      // spawn logic: chance increases with level and speed (but keep it reasonable)
+      const spawnChance = 0.01 + (state.level / MAX_LEVEL) * 0.09 + state.speed * 0.002;
+      if(Math.random() < spawnChance) spawnStar();
+
+      // update HUD elements
+      scoreEl.textContent = state.score;
+      levelEl.textContent = `${state.level} / ${MAX_LEVEL}`;
+      speedEl.textContent = state.speed.toFixed(2);
+      livesEl.textContent = state.lives;
+    }
+
+    function loop(){
+      update(); draw();
+      if(state.running) animationId = requestAnimationFrame(loop);
+    }
+
+    function recalcSpeed(){
+      // speed scaling formula:
+      // speed = baseSpeed * (1 + (level-1) * 0.003)
+      // ensures progressive but controllable growth; at level 1000 speed ≈ base * (1 + 999*0.003) ≈ base * 3.997
+      state.speed = state.baseSpeed * (1 + (state.level - 1) * 0.003);
+      // also slightly shrink paddle every some levels for challenge (keeps core mechanics same; optional)
+      // but as per your request we won't change gameplay mechanics except speed/colors/levels/sounds.
+    }
+
+    function startGame(){
+      // reset
+      state.score = 0;
+      state.level = 1;
+      state.baseSpeed = 1.0;
+      state.speed = 1.0;
+      state.lives = 3;
+      stars = [];
+      state.running = true;
+      if(animationId) cancelAnimationFrame(animationId);
+      if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+      playClick();
+      loop();
+    }
+
+    function endGame(){
+      state.running = false;
+      cancelAnimationFrame(animationId);
+      // simple English prompt
+      setTimeout(()=>{
+        if(confirm('Game over. Your score: '+state.score+'. Play again?')){
+          startGame();
+        }
+      },60);
+    }
+
+    // player controls
+    let keys = {};
+    window.addEventListener('keydown', e=>{ keys[e.key] = true; handleInput(); });
+    window.addEventListener('keyup', e=>{ keys[e.key] = false; });
+
+    function handleInput(){
+      if(keys['ArrowLeft'] || keys['a'] || keys['A']){
+        player.x = Math.max(6, player.x - player.speed*1.6);
+      }
+      if(keys['ArrowRight'] || keys['d'] || keys['D']){
+        player.x = Math.min(W - player.w - 6, player.x + player.speed*1.6);
+      }
+    }
+
+    // mouse/touch
+    let dragging = false;
+    canvas.addEventListener('mousedown', e=>{ dragging = true; moveToMouse(e); });
+    canvas.addEventListener('mousemove', e=>{ if(dragging) moveToMouse(e); });
+    window.addEventListener('mouseup', ()=> dragging = false);
+    canvas.addEventListener('touchstart', e=>{ dragging=true; moveToTouch(e); });
+    canvas.addEventListener('touchmove', e=>{ moveToTouch(e); e.preventDefault(); });
+    canvas.addEventListener('touchend', ()=> dragging=false);
+
+    function moveToMouse(e){
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left - player.w/2;
+      player.x = Math.min(Math.max(6,x), W - player.w - 6);
+    }
+    function moveToTouch(e){
+      const t = e.touches[0];
+      const rect = canvas.getBoundingClientRect();
+      const x = t.clientX - rect.left - player.w/2;
+      player.x = Math.min(Math.max(6,x), W - player.w - 6);
+    }
+
+    // input loop
+    setInterval(()=>{ handleInput(); }, 20);
+
+    // buttons
+    startBtn.addEventListener('click', ()=>{ if(!state.running) startGame(); });
+    restartBtn.addEventListener('click', ()=>{ startGame(); });
+
+    // fit canvas to container while maintaining ratio
+    function fit(){
+      const wrap = canvas.parentElement;
+      const maxW = Math.min(700, wrap.clientWidth - 10);
+      canvas.width = Math.floor(maxW);
+      canvas.height = Math.floor(maxW * 0.6);
+      W = canvas.width; H = canvas.height;
+      player.y = H - 32;
+    }
+    window.addEventListener('resize', fit);
+    fit();
+
+    // initial draw
+    draw();
+
+    // ensure speed recalculation at start
+    recalcSpeed();
+
+  </script>
+</body>
+</html>
